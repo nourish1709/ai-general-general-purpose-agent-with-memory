@@ -27,9 +27,12 @@ class LongTermMemoryStore:
         #TODO:
         # 1. Set endpoint
         # 2. Create SentenceTransformer as model, model name is `all-MiniLM-L6-v2`
-        # 3. Create cache, doct of str and MemoryCollection (it is imitation of cache, normally such cache should be set aside)
+        # 3. Create cache, dict of str and MemoryCollection (it is imitation of cache, normally such cache should be set aside)
         # 4. Make `faiss.omp_set_num_threads(1)` (without this set up you won't be able to work in debug mode in `_deduplicate_fast` method
-        raise NotImplementedError()
+        self.endpoint = endpoint
+        self.model = SentenceTransformer(model_name_or_path='all-MiniLM-L6-v2')
+        self.cache: dict[str, MemoryCollection] = {}
+        faiss.omp_set_num_threads(1)
 
     async def _get_memory_file_path(self, dial_client: AsyncDial) -> str:
         """Get the path to the memory file in DIAL bucket."""
@@ -38,7 +41,8 @@ class LongTermMemoryStore:
         # 2. Return string with path in such format: `files/{bucket_with_app_home}/__long-memories/data.json`
         #    The memories will persist in appdata for this agent in `__long-memories` folder and `data.json` file
         #    (You will be able to check it also in Chat UI in attachments)
-        raise NotImplementedError()
+        home_path = await dial_client.my_appdata_home()
+        return f"files/{(home_path / '__long-memories/data.json').as_posix()}"
 
     async def _load_memories(self, api_key: str) -> MemoryCollection:
         #TODO:
@@ -59,7 +63,23 @@ class LongTermMemoryStore:
         #       - create MemoryCollection (it will have empty memories, set up time for updated_at, more detailed take
         #         a look at MemoryCollection pydentic model and it Fields)
         # 5. Return created MemoryCollection
-        raise NotImplementedError()
+        dial_client = AsyncDial(base_url=self.endpoint, api_key=api_key, api_version='2025-01-01-preview')
+        memory_file_path = await self._get_memory_file_path(dial_client)
+        if memory_file_path in self.cache:
+            return self.cache.get(memory_file_path)
+
+        try:
+            response = await dial_client.files.download(memory_file_path)
+            content = response.get_content().decode('utf-8', errors='ignore')
+            content_json = json.loads(content)
+            return MemoryCollection.model_validate(content_json)
+        except Exception as e:
+            print('Exception while loading memories', e)
+            collection = MemoryCollection()
+
+        self.cache[memory_file_path] = collection
+
+        return collection
 
     async def _save_memories(self, api_key: str, memories: MemoryCollection):
         """Save memories to DIAL bucket and update cache."""
@@ -73,7 +93,13 @@ class LongTermMemoryStore:
         #    1000 memories but anyway for 1000 memories it will be ~6-8Mb, so, we need to make at least these small
         #    efforts to make it smaller 😉
         # 5. Put to cache (kind reminder the key is memory file path)
-        raise NotImplementedError()
+        dial_client = AsyncDial(base_url=self.endpoint, api_key=api_key, api_version='2025-01-01-preview')
+        memory_file_path = await self._get_memory_file_path(dial_client)
+        memories.updated_at = datetime.now(UTC)
+        memories_json = memories.model_dump_json()
+        file_bytes = memories_json.encode('utf-8')
+        await dial_client.files.upload(memory_file_path, file_bytes)
+        self.cache[memory_file_path] = memories
 
     async def add_memory(self, api_key: str, content: str, importance: float, category: str, topics: list[str]) -> str:
         """Add a new memory to storage."""
@@ -88,7 +114,21 @@ class LongTermMemoryStore:
         # 4. Add to memories created memory
         # 5. Save memories (it is PUT request bzw, -> https://dialx.ai/dial_api#tag/Files/operation/uploadFile)
         # 6. Return information that content has benn successfully stored
-        raise NotImplementedError()
+        memory_collection = await self._load_memories(api_key)
+        embedding = self.model.encode([content])[0].tolist()
+        memory = Memory(
+            data = MemoryData(
+                id=int(datetime.now(UTC).timestamp()),
+                content=content,
+                importance=importance,
+                category=category,
+                topics=topics
+            ),
+            embedding=embedding
+        )
+        memory_collection.memories.append(memory)
+        await self._save_memories(api_key, memory_collection)
+        return f'Content has been successfully stored: {content}'
 
     async def search_memories(self, api_key: str, query: str, top_k: int = 5) -> list[MemoryData]:
         """
@@ -104,7 +144,12 @@ class LongTermMemoryStore:
         # 3. Check if they needs_deduplication, if yes then deduplicate_and_save (need to implements both of these methods)
         # 4. Make vector search (embeddings are part of memory)😈
         # 5. Return `top_k` MemoryData based on vector search
-        raise NotImplementedError()
+        memory_collection = await self._load_memories(api_key)
+        if not memory_collection.memories:
+            return []
+
+        if self._needs_deduplication(memory_collection):
+            collection = await self._deduplicate_and_save(api_key, memory_collection)
 
     def _needs_deduplication(self, collection: MemoryCollection) -> bool:
         """Check if deduplication is needed (>24 hours since last deduplication)."""
