@@ -1,4 +1,6 @@
 import os
+from functools import cache
+
 os.environ['OMP_NUM_THREADS'] = '1'
 
 import json
@@ -144,19 +146,47 @@ class LongTermMemoryStore:
         # 3. Check if they needs_deduplication, if yes then deduplicate_and_save (need to implements both of these methods)
         # 4. Make vector search (embeddings are part of memory)😈
         # 5. Return `top_k` MemoryData based on vector search
-        memory_collection = await self._load_memories(api_key)
-        if not memory_collection.memories:
+        collection = await self._load_memories(api_key)
+        if not collection.memories:
             return []
 
-        if self._needs_deduplication(memory_collection):
-            collection = await self._deduplicate_and_save(api_key, memory_collection)
+        if self._needs_deduplication(collection):
+            collection = await self._deduplicate_and_save(api_key, collection)
+
+        embeddings = np.array([m.embedding for m in collection.memories]).astype('float32')
+        norms = np.linalg.norm(embeddings, axis=1, keepdims=True)
+        normalized_embeddings = embeddings / norms
+
+        index = faiss.IndexFlatIP(normalized_embeddings.shape[1])
+        index.add(normalized_embeddings)
+
+        query_embedding = self.model.encode([query]).astype('float32')
+        query_norm = np.linalg.norm(query_embedding, keepdims=True)
+        normalized_query = query_embedding / query_norm
+
+        k = min(top_k, len(collection.memories))
+        similarities, indices = index.search(normalized_query, k)
+
+        results = [collection.memories[i].data for i in indices[0]]
+
+        return results
 
     def _needs_deduplication(self, collection: MemoryCollection) -> bool:
         """Check if deduplication is needed (>24 hours since last deduplication)."""
         #TODO:
         # The criteria for deduplication (collection length > 10 and >24 hours since last deduplication) or
         # (collection length > 10 last deduplication is None)
-        raise NotImplementedError()
+        try:
+            # If never deduplicated, trigger it
+            if len(collection.memories) > 10 and collection.last_deduplicated_at is None:
+                return True
+
+            time_since_dedup = datetime.now(UTC) - collection.last_deduplicated_at
+            return len(collection.memories) > 10 and time_since_dedup > timedelta(hours=self.DEDUP_INTERVAL_HOURS)
+        except Exception as e:
+            print(f"Error checking deduplication need: {e}")
+            return False
+
 
     async def _deduplicate_and_save(self, api_key: str, collection: MemoryCollection) -> MemoryCollection:
         """
@@ -168,7 +198,11 @@ class LongTermMemoryStore:
         # 2. Update last_deduplicated_at as now
         # 3. Save deduplicated memories
         # 4. Return deduplicated collection
-        raise NotImplementedError()
+        deduplicated = self._deduplicate_fast(collection.memories)
+        collection.last_deduplicated_at = datetime.now()
+        collection.memories = deduplicated
+        await self._save_memories(api_key, collection)
+        return collection
 
     def _deduplicate_fast(self, memories: list[Memory]) -> list[Memory]:
         """
@@ -185,7 +219,42 @@ class LongTermMemoryStore:
         # Among duplicates remember about `importance`, most important have more priorities to survive
         # It must be fast, it is possible to do for O(n log n), probably you can find faster way (share with community if do 😉)
         # Return deduplicated memories
-        raise NotImplementedError()
+        if len(memories) < 2:
+            return memories
+
+        embeddings = np.array([m.embedding for m in memories]).astype('float32')
+        n = len(embeddings)
+
+        norms = np.linalg.norm(embeddings, axis=1, keepdims=True)
+        normalized_embeddings = embeddings / norms
+
+        index = faiss.IndexFlatIP(normalized_embeddings.shape[1])
+        index.add(normalized_embeddings)
+
+        k = min(10, n)
+        similarities, indices = index.search(normalized_embeddings, k)
+
+        duplicates_to_remove = set()
+
+        for i in range(n):
+            if i in duplicates_to_remove:
+                continue
+
+            for j in range(1, k):
+                neighbor_idx = indices[i][j]
+
+                if neighbor_idx in duplicates_to_remove:
+                    continue
+
+                if similarities[i][j] > 0.75:
+                    if memories[i].data.importance >= memories[neighbor_idx].data.importance:
+                        duplicates_to_remove.add(neighbor_idx)
+                    else:
+                        duplicates_to_remove.add(i)
+                        break
+
+        deduplicated = [m for i, m in enumerate(memories) if i not in duplicates_to_remove]
+        return deduplicated
 
     async def delete_all_memories(self, api_key: str, ) -> str:
         """
@@ -199,4 +268,9 @@ class LongTermMemoryStore:
         # 2. Get memory file path
         # 3. Delete file
         # 4. Return info about successful memory deletion
-        raise NotImplementedError()
+        dial_client = AsyncDial(base_url=self.endpoint, api_key=api_key, api_version='2025-01-01-preview')
+        memory_file_path = await self._get_memory_file_path(dial_client)
+        await dial_client.files.delete(memory_file_path)
+        del self.cache[memory_file_path]
+
+        return "Successfully deleted all long-term memories."

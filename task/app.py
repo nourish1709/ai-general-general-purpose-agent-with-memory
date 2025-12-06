@@ -46,6 +46,8 @@ class GeneralPurposeAgentApplication(ChatCompletion):
             raise e
 
     async def _create_tools(self) -> list[BaseTool]:
+        long_term_memory_store = LongTermMemoryStore(DIAL_ENDPOINT)
+
         tools: list[BaseTool] = [
             ImageGenerationTool(endpoint=DIAL_ENDPOINT),
             FileContentExtractionTool(endpoint=DIAL_ENDPOINT),
@@ -62,6 +64,9 @@ class GeneralPurposeAgentApplication(ChatCompletion):
 
             #TODO:
             # Add tools with Long-term memory capabilities
+            DeleteMemoryTool(long_term_memory_store),
+            SearchMemoryTool(long_term_memory_store),
+            StoreMemoryTool(long_term_memory_store)
         ]
 
         tools.extend(await self._get_mcp_tools("http://localhost:8051/mcp"))
